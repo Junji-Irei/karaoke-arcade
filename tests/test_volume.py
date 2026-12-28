@@ -6,7 +6,7 @@ from tests.support import PlayerTestCase, wait, wait_until
 class VolumeTest(PlayerTestCase):
     """Usa a saída de áudio real, com vídeos em silêncio."""
 
-    audio = True
+    vlc_options = ()
 
     def assert_volume(self, expected):
         player = self.window.player

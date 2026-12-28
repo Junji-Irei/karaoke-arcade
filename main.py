@@ -61,10 +61,14 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from pitch import PitchShifter
+
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv",
     ".webm", ".mpeg", ".mpg", ".m4v"
 }
+
+MAX_PITCH = 6
 
 
 def get_video_folder():
@@ -84,7 +88,7 @@ class KaraokePlayer(QMainWindow):
 
         self.setWindowTitle("Karaoke Arcade")
         self.resize(1280, 800)
-        self.setMinimumSize(950, 600)
+        self.setMinimumSize(950, 630)
 
         self.video_folder = get_video_folder()
         self.video_files = []
@@ -95,10 +99,13 @@ class KaraokePlayer(QMainWindow):
         self.is_paused = False
         self.full_playback = False
         self.volume_pending = False
+        self.pitch = 0
+        self.pitch_pending = False
         self.preview_thumbnail = QPixmap()
 
         self.vlc_instance = vlc.Instance("--avcodec-hw=none")
         self.player = self.vlc_instance.media_player_new()
+        self.pitch_shifter = PitchShifter(self.player)
 
         self.preview_poll_timer = QTimer(self)
         self.preview_poll_timer.setInterval(200)
@@ -151,7 +158,9 @@ class KaraokePlayer(QMainWindow):
             # Mostra os controles sobre o vídeo
             self.controls_overlay.show()
             self.exit_cinema_button.show()
-            self.move_controls(self.controls_overlay_layout)
+            self.move_controls(
+                self.controls_overlay_layout, self.controls_overlay_layout
+            )
             self.position_controls_overlay()
     
         else:
@@ -170,19 +179,23 @@ class KaraokePlayer(QMainWindow):
             # Esconde os controles exclusivos do modo cinema
             self.controls_overlay.hide()
             self.exit_cinema_button.hide()
-            self.move_controls(self.panel_controls_layout)
+            self.move_controls(
+                self.panel_controls_layout, self.panel_pitch_layout
+            )
     
             # Restaura o espaçamento original
             self.player_layout.setContentsMargins(16, 16, 16, 16)
             self.player_layout.setSpacing(12)
 
-    def move_controls(self, layout):
+    def move_controls(self, layout, pitch_layout):
         """Leva os controles para o vídeo (cinema) ou para o painel (menu)."""
         layout.addWidget(self.pause_button)
         layout.addWidget(self.stop_button)
         layout.addWidget(self.volume_control, 1)
+        pitch_layout.addWidget(self.pitch_control)
         # Trocar de layout esconde o widget até o próximo ciclo do Qt.
         self.volume_control.show()
+        self.pitch_control.setVisible(self.pitch_shifter.available)
         self.update_controls()
 
     def update_controls(self):
@@ -408,10 +421,16 @@ class KaraokePlayer(QMainWindow):
         self.volume_value.setObjectName("muted")
         volume_row.addWidget(self.volume_value)
 
+        self.build_pitch_control()
+
         self.panel_controls_layout = QHBoxLayout()
         self.panel_controls_layout.setSpacing(10)
         player_layout.addLayout(self.panel_controls_layout)
-        self.move_controls(self.panel_controls_layout)
+        self.panel_pitch_layout = QHBoxLayout()
+        player_layout.addLayout(self.panel_pitch_layout)
+        self.move_controls(
+            self.panel_controls_layout, self.panel_pitch_layout
+        )
 
         main.addWidget(self.player_panel, 1)
 
@@ -424,6 +443,40 @@ class KaraokePlayer(QMainWindow):
         self.footer_widget.setObjectName("footer")
         self.footer_widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self.footer_widget)
+
+    def build_pitch_control(self):
+        self.pitch_control = QWidget()
+        row = QHBoxLayout(self.pitch_control)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        label = QLabel("TOM")
+        label.setObjectName("muted")
+
+        self.pitch_down_button = QPushButton("−")
+        self.pitch_down_button.setToolTip("Descer meio tom")
+        self.pitch_down_button.clicked.connect(self.lower_pitch)
+        self.pitch_value = QLabel()
+        self.pitch_value.setObjectName("pitchValue")
+        self.pitch_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pitch_value.setMinimumWidth(26)
+        self.pitch_up_button = QPushButton("+")
+        self.pitch_up_button.setToolTip("Subir meio tom")
+        self.pitch_up_button.clicked.connect(self.raise_pitch)
+        self.pitch_reset_button = QPushButton("ORIGINAL")
+        self.pitch_reset_button.setToolTip("Voltar ao tom original")
+        self.pitch_reset_button.clicked.connect(self.reset_pitch)
+
+        for widget in (
+            label, self.pitch_down_button, self.pitch_value,
+            self.pitch_up_button, self.pitch_reset_button,
+        ):
+            if isinstance(widget, QPushButton):
+                widget.setObjectName("pitchButton")
+            row.addWidget(widget)
+        row.addStretch()
+
+        self.set_pitch(0)
 
     def apply_style(self):
         self.setStyleSheet("""
@@ -572,6 +625,26 @@ class KaraokePlayer(QMainWindow):
                 background-color: #383D54;
             }
 
+            QLabel#pitchValue {
+                color: #43E8FF;
+                font-weight: bold;
+            }
+
+            QPushButton#pitchButton {
+                background-color: #282C3D;
+                color: #D5D8E8;
+                padding: 5px 11px;
+            }
+
+            QPushButton#pitchButton:hover {
+                background-color: #383D54;
+            }
+
+            QPushButton#pitchButton:disabled {
+                background-color: #1F2230;
+                color: #5C617A;
+            }
+
             QSlider::groove:horizontal {
                 background: #36394B;
                 height: 5px;
@@ -693,6 +766,7 @@ class KaraokePlayer(QMainWindow):
 
     def show_selected(self, path):
         """Mostra a música no painel, sem tocar nada."""
+        self.set_pitch(0)
         self.current_video = path
         self.stop_video()
         if path is None:
@@ -733,6 +807,7 @@ class KaraokePlayer(QMainWindow):
         self.preview_finish_timer.stop()
         self.playback_timer.stop()
         self.volume_pending = False
+        self.pitch_pending = False
         if self.preview_capture_path is not None:
             try:
                 self.preview_capture_path.unlink(missing_ok=True)
@@ -740,14 +815,37 @@ class KaraokePlayer(QMainWindow):
                 pass
             self.preview_capture_path = None
 
-    def apply_volume(self):
-        # O VLC ignora o volume enquanto não abre a saída de áudio;
-        # monitor_playback insiste até ele ser aceito.
+    def apply_sound(self):
+        # O VLC ignora volume e tom enquanto não abre a saída de áudio;
+        # monitor_playback insiste até eles serem aceitos.
         self.volume_pending = True
+        self.pitch_pending = True
         self.playback_timer.start()
         self.player.audio_set_volume(self.volume_slider.value())
 
+    def set_pitch(self, semitones):
+        self.pitch = max(-MAX_PITCH, min(MAX_PITCH, semitones))
+        self.pitch_value.setText(f"{self.pitch:+d}" if self.pitch else "0")
+        self.pitch_down_button.setEnabled(self.pitch > -MAX_PITCH)
+        self.pitch_up_button.setEnabled(self.pitch < MAX_PITCH)
+        self.pitch_reset_button.setEnabled(self.pitch != 0)
+        self.pitch_pending = True
+
+    # Métodos, e não lambdas: um lambda com self prende a janela na memória,
+    # e destruí-la depois do Qt derrubava os testes ao encerrar.
+    def lower_pitch(self):
+        self.set_pitch(self.pitch - 1)
+
+    def raise_pitch(self):
+        self.set_pitch(self.pitch + 1)
+
+    def reset_pitch(self):
+        self.set_pitch(0)
+
     def monitor_playback(self):
+        if self.pitch_pending and self.pitch_shifter.apply(self.pitch):
+            self.pitch_pending = False
+
         if self.volume_pending:
             volume = self.player.audio_get_volume()
             if volume == self.volume_slider.value():
@@ -769,6 +867,9 @@ class KaraokePlayer(QMainWindow):
         self.update_controls()
         self.player.stop()
 
+        # Cada música começa no tom original, para o próximo cantor.
+        if path != self.current_video:
+            self.set_pitch(0)
         self.current_video = path
         self.now_playing.setText(path.stem)
         self.preview_status.setText("●  PREPARANDO PRÉVIA...")
@@ -807,7 +908,7 @@ class KaraokePlayer(QMainWindow):
             # Trecho de até 25 segundos centrado no meio.
             preview_start = max(0, duration // 2 - 12_500)
             self.player.set_time(preview_start)
-            self.apply_volume()
+            self.apply_sound()
 
             self.preview_status.setText(
                 "●  PRÉVIA AUTOMÁTICA — 25 SEGUNDOS"
@@ -818,7 +919,7 @@ class KaraokePlayer(QMainWindow):
         # Alguns vídeos demoram para informar a duração.
         if self.preview_attempts >= 25:
             self.preview_poll_timer.stop()
-            self.apply_volume()
+            self.apply_sound()
             self.preview_status.setText(
                 "●  PRÉVIA — DURAÇÃO INDISPONÍVEL"
             )
@@ -942,7 +1043,7 @@ class KaraokePlayer(QMainWindow):
         if not getattr(self, "cinema_mode", False):
             self.toggle_full_video()
         self.player.play()
-        self.apply_volume()
+        self.apply_sound()
         self.is_paused = False
         self.pause_button.setText("⏸  PAUSAR")
         # O VLC cria a janela de vídeo de forma assíncrona; eleve o overlay

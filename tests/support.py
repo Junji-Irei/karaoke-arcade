@@ -1,5 +1,6 @@
 """Apoio aos testes: vídeos sintéticos mudos e o player real fora da tela."""
 import atexit
+import math
 import shutil
 import struct
 import tempfile
@@ -21,8 +22,9 @@ def _chunk(name, data):
     return name + struct.pack("<I", len(data)) + data + padding
 
 
-def write_avi(path, seconds, width=64, height=48, fps=10, rate=8000):
-    """Grava um AVI sem compressão com uma trilha de áudio em silêncio."""
+def write_avi(path, seconds, width=64, height=48, fps=10, rate=8000,
+              tone=0):
+    """Grava um AVI sem compressão, em silêncio ou com um tom puro (Hz)."""
     frames = seconds * fps
     frame_size = width * height * 3
     audio_size = rate // fps * 2
@@ -50,10 +52,18 @@ def write_avi(path, seconds, width=64, height=48, fps=10, rate=8000):
         "<HHIIHH", 1, 1, rate, rate * 2, 2, 16
     ))))
 
+    samples = audio_size // 2
+
+    def sound(number):
+        return struct.pack(f"<{samples}h", *(
+            int(8000 * math.sin(2 * math.pi * tone * position / rate))
+            for position in range(number * samples, (number + 1) * samples)
+        ))
+
     body, index, offset = [], [], 4
     for number in range(frames):
         picture = bytes([number % 256, 80, 160]) * (width * height)
-        for name, data in ((b"00db", picture), (b"01wb", b"\0" * audio_size)):
+        for name, data in ((b"00db", picture), (b"01wb", sound(number))):
             index.append(struct.pack("<4sIII", name, 0x10, offset, len(data)))
             body.append(_chunk(name, data))
             offset += len(body[-1])
@@ -88,7 +98,7 @@ def wait_until(condition, timeout=5.0):
 
 
 class PlayerTestCase(unittest.TestCase):
-    audio = False
+    vlc_options = ("--no-audio",)
 
     def setUp(self):
         patches = [
@@ -96,12 +106,13 @@ class PlayerTestCase(unittest.TestCase):
                 main, "get_video_folder", lambda: VIDEO_FOLDER
             ),
             mock.patch.object(main, "print", lambda *_: None, create=True),
-        ]
-        if not self.audio:
-            patches.append(mock.patch.object(main, "vlc", SimpleNamespace(
+            mock.patch.object(main, "vlc", SimpleNamespace(
                 State=vlc.State,
-                Instance=lambda *args: vlc.Instance(*args, "--no-audio"),
-            )))
+                Instance=lambda *args: vlc.Instance(
+                    *args, *self.vlc_options
+                ),
+            )),
+        ]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
