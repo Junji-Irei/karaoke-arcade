@@ -93,6 +93,8 @@ class KaraokePlayer(QMainWindow):
         self.preview_active = False
         self.preview_attempts = 0
         self.is_paused = False
+        self.full_playback = False
+        self.volume_pending = False
         self.preview_thumbnail = QPixmap()
 
         self.vlc_instance = vlc.Instance("--avcodec-hw=none")
@@ -112,6 +114,11 @@ class KaraokePlayer(QMainWindow):
         self.preview_finish_timer.setSingleShot(True)
         self.preview_finish_timer.timeout.connect(self.finish_preview)
         self.preview_capture_path = None
+
+        # Consulta o VLC pela thread do Qt: os eventos dele chegam em outra.
+        self.playback_timer = QTimer(self)
+        self.playback_timer.setInterval(100)
+        self.playback_timer.timeout.connect(self.monitor_playback)
 
         self.build_interface()
         self.apply_style()
@@ -144,8 +151,7 @@ class KaraokePlayer(QMainWindow):
             # Mostra os controles sobre o vídeo
             self.controls_overlay.show()
             self.exit_cinema_button.show()
-            self.pause_button.show()
-            self.stop_button.show()
+            self.move_controls(self.controls_overlay_layout)
             self.position_controls_overlay()
     
         else:
@@ -164,17 +170,25 @@ class KaraokePlayer(QMainWindow):
             # Esconde os controles exclusivos do modo cinema
             self.controls_overlay.hide()
             self.exit_cinema_button.hide()
-            self.pause_button.hide()
-            self.stop_button.hide()
+            self.move_controls(self.panel_controls_layout)
     
             # Restaura o espaçamento original
             self.player_layout.setContentsMargins(16, 16, 16, 16)
             self.player_layout.setSpacing(12)
 
+    def move_controls(self, layout):
+        """Leva os controles para o vídeo (cinema) ou para o painel (menu)."""
+        layout.addWidget(self.pause_button)
+        layout.addWidget(self.stop_button)
+        layout.addWidget(self.volume_control, 1)
+        # Trocar de layout esconde o widget até o próximo ciclo do Qt.
+        self.volume_control.show()
+        self.update_controls()
 
-
-
-
+    def update_controls(self):
+        # Pausar e parar só fazem sentido com uma música completa tocando.
+        self.pause_button.setVisible(self.full_playback)
+        self.stop_button.setVisible(self.full_playback)
 
     def build_interface(self):
         central = QWidget()
@@ -297,7 +311,7 @@ class KaraokePlayer(QMainWindow):
 
         self.video_frame = QFrame()
         self.video_frame.setObjectName("videoFrame")
-        self.video_frame.setMinimumSize(280, 220)
+        self.video_frame.setMinimumSize(280, 180)
         self.video_frame.setSizePolicy(
             QSizePolicy.Policy.Ignored,
             QSizePolicy.Policy.Ignored
@@ -363,18 +377,15 @@ class KaraokePlayer(QMainWindow):
         self.pause_button = QPushButton("⏸  PAUSAR")
         self.pause_button.setObjectName("secondaryButton")
         self.pause_button.clicked.connect(self.toggle_pause)
-        self.controls_overlay_layout.addWidget(self.pause_button)
-        self.pause_button.hide()
         self.exit_cinema_button.hide()
 
         self.stop_button = QPushButton("■  PARAR")
         self.stop_button.setObjectName("secondaryButton")
         self.stop_button.clicked.connect(self.stop_video)
-        self.controls_overlay_layout.addWidget(self.stop_button)
-        self.stop_button.hide()
 
-
-        volume_row = QHBoxLayout()
+        self.volume_control = QWidget()
+        volume_row = QHBoxLayout(self.volume_control)
+        volume_row.setContentsMargins(0, 0, 0, 0)
 
         volume_label = QLabel("VOLUME")
         volume_label.setObjectName("muted")
@@ -385,17 +396,20 @@ class KaraokePlayer(QMainWindow):
         )
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(70)
-        self.volume_slider.setMinimumWidth(120)
+        self.volume_slider.setMinimumWidth(60)
         self.volume_slider.valueChanged.connect(
             self.change_volume
         )
         volume_row.addWidget(self.volume_slider, 1)
-        self.controls_overlay_layout.addLayout(volume_row)
         self.controls_overlay.hide()
         self.volume_value = QLabel("70%")
         self.volume_value.setObjectName("muted")
         volume_row.addWidget(self.volume_value)
 
+        self.panel_controls_layout = QHBoxLayout()
+        self.panel_controls_layout.setSpacing(10)
+        player_layout.addLayout(self.panel_controls_layout)
+        self.move_controls(self.panel_controls_layout)
 
         main.addWidget(self.player_panel, 1)
 
@@ -697,6 +711,8 @@ class KaraokePlayer(QMainWindow):
         self.preview_poll_timer.stop()
         self.preview_end_timer.stop()
         self.preview_finish_timer.stop()
+        self.playback_timer.stop()
+        self.volume_pending = False
         if self.preview_capture_path is not None:
             try:
                 self.preview_capture_path.unlink(missing_ok=True)
@@ -704,9 +720,33 @@ class KaraokePlayer(QMainWindow):
                 pass
             self.preview_capture_path = None
 
+    def apply_volume(self):
+        # O VLC ignora o volume enquanto não abre a saída de áudio;
+        # monitor_playback insiste até ele ser aceito.
+        self.volume_pending = True
+        self.playback_timer.start()
+        self.player.audio_set_volume(self.volume_slider.value())
+
+    def monitor_playback(self):
+        if self.volume_pending:
+            volume = self.player.audio_get_volume()
+            if volume == self.volume_slider.value():
+                self.volume_pending = False
+            elif volume >= 0:
+                self.player.audio_set_volume(self.volume_slider.value())
+
+        if self.full_playback and self.player.get_state() in (
+            vlc.State.Ended, vlc.State.Error
+        ):
+            self.stop_video()
+            if getattr(self, "cinema_mode", False):
+                self.toggle_full_video()
+
     def start_preview(self, path):
         self.cancel_preview_timers()
         self.preview_active = False
+        self.full_playback = False
+        self.update_controls()
         self.player.stop()
 
         self.current_video = path
@@ -747,9 +787,7 @@ class KaraokePlayer(QMainWindow):
             # Trecho de até 25 segundos centrado no meio.
             preview_start = max(0, duration // 2 - 12_500)
             self.player.set_time(preview_start)
-            self.player.audio_set_volume(
-                self.volume_slider.value()
-            )
+            self.apply_volume()
 
             self.preview_status.setText(
                 "●  PRÉVIA AUTOMÁTICA — 25 SEGUNDOS"
@@ -760,9 +798,7 @@ class KaraokePlayer(QMainWindow):
         # Alguns vídeos demoram para informar a duração.
         if self.preview_attempts >= 25:
             self.preview_poll_timer.stop()
-            self.player.audio_set_volume(
-                self.volume_slider.value()
-            )
+            self.apply_volume()
             self.preview_status.setText(
                 "●  PRÉVIA — DURAÇÃO INDISPONÍVEL"
             )
@@ -845,6 +881,12 @@ class KaraokePlayer(QMainWindow):
         if item is not None and isinstance(item, QListWidgetItem):
             self.video_list.setCurrentItem(item)
 
+        # A música já está tocando: volta ao vídeo sem recomeçar.
+        if self.full_playback:
+            if not getattr(self, "cinema_mode", False):
+                self.toggle_full_video()
+            return
+
         if self.current_video is None:
             item = self.video_list.currentItem()
             if item is None:
@@ -867,9 +909,8 @@ class KaraokePlayer(QMainWindow):
         )
         self.video_frame.updateGeometry()
         self.video_frame.repaint()
-        self.player.audio_set_volume(
-            self.volume_slider.value()
-        )
+        self.full_playback = True
+        self.update_controls()
 
         self.video_message.hide()
         self.now_playing.setText(
@@ -881,6 +922,7 @@ class KaraokePlayer(QMainWindow):
         if not getattr(self, "cinema_mode", False):
             self.toggle_full_video()
         self.player.play()
+        self.apply_volume()
         self.is_paused = False
         self.pause_button.setText("⏸  PAUSAR")
         # O VLC cria a janela de vídeo de forma assíncrona; eleve o overlay
@@ -940,6 +982,8 @@ class KaraokePlayer(QMainWindow):
     def stop_video(self):
         self.cancel_preview_timers()
         self.preview_active = False
+        self.full_playback = False
+        self.update_controls()
         self.player.stop()
         self.is_paused = False
         self.pause_button.setText("⏸  PAUSAR")
