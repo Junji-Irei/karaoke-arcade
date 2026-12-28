@@ -1,0 +1,11 @@
+# Ambientes Python
+.venv*/
+__pycache__/
+*.pyc
+
+# Saídas do PyInstaller
+build*/
+dist*/
+
+# Biblioteca de vídeos do usuário
+videos/
