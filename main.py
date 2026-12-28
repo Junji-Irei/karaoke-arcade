@@ -277,9 +277,11 @@ class KaraokePlayer(QMainWindow):
 
         self.video_list = QListWidget()
         self.video_list.setObjectName("videoList")
-        self.video_list.currentItemChanged.connect(
+        # Seleção, e não item atual: receber o foco muda o item atual sozinho.
+        self.video_list.itemSelectionChanged.connect(
             self.on_video_selected
         )
+        self.video_list.itemClicked.connect(self.choose_video)
         self.video_list.itemDoubleClicked.connect(
             self.play_selected_full
         )
@@ -671,6 +673,15 @@ class KaraokePlayer(QMainWindow):
             )
             self.video_list.addItem(item)
 
+        # Destaca sem tocar: a prévia só começa quando a pessoa escolhe.
+        if self.current_video in matches:
+            self.video_list.setCurrentRow(
+                matches.index(self.current_video)
+            )
+        elif not self.full_playback:
+            self.video_list.setCurrentRow(0 if matches else -1)
+            self.show_selected(matches[0] if matches else None)
+
         self.video_list.blockSignals(False)
 
         self.library_count.setText(
@@ -680,13 +691,15 @@ class KaraokePlayer(QMainWindow):
             f"{len(matches)} músicas encontradas"
         )
 
-        if matches:
-            self.video_list.setCurrentRow(0)
-        else:
-            self.stop_video()
-            self.current_video = None
+    def show_selected(self, path):
+        """Mostra a música no painel, sem tocar nada."""
+        self.current_video = path
+        self.stop_video()
+        if path is None:
             self.now_playing.setText("Nenhuma música encontrada")
             self.preview_status.setText("●  SEM RESULTADOS")
+        else:
+            self.now_playing.setText(path.stem)
 
     def on_category_changed(self, current, previous):
         if current is None:
@@ -697,13 +710,20 @@ class KaraokePlayer(QMainWindow):
         )
         self.refresh_video_list()
 
-    def on_video_selected(self, current, previous):
-        if current is None:
-            return
+    def on_video_selected(self):
+        for item in self.video_list.selectedItems():
+            self.choose_video(item)
 
+    def choose_video(self, item):
         path = Path(
-            current.data(Qt.ItemDataRole.UserRole)
+            item.data(Qt.ItemDataRole.UserRole)
         )
+
+        # Um clique também muda a seleção; não recomeça o que já toca.
+        if path == self.current_video and (
+            self.preview_active or self.full_playback
+        ):
+            return
 
         self.start_preview(path)
 
