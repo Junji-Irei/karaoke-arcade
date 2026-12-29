@@ -70,6 +70,21 @@ Formatos aceitos: MP4, MKV, AVI, MOV, WMV, WEBM, MPEG, MPG e M4V.
 
 O projeto não inclui músicas nem vídeos.
 
+## Versão portátil
+
+Dá para gerar uma pasta feita para rodar em Windows 10 ou 11 de 64 bits, sem
+instalar nada, nem Python nem VLC:
+
+```powershell
+.venv\Scripts\python.exe -m pip install pyinstaller==6.22.3
+.venv\Scripts\python.exe -m PyInstaller --distpath dist_portatil KaraokeArcade.spec
+```
+
+Copie a pasta `dist_portatil\KaraokeArcade` inteira e abra o
+`KaraokeArcade.exe`. As músicas ficam na pasta `videos`, ao lado dele.
+
+Gerar de novo apaga a pasta anterior, inclusive os vídeos que estiverem nela.
+
 ## Atalhos
 
 | Ação | Como fazer |
@@ -118,5 +133,5 @@ A suíte leva cerca de dois minutos.
 
 - Só funciona no Windows.
 - O ajuste de tom depende do VLC 3 e pode precisar de mudanças no VLC 4.
-- Ainda não há um instalador pronto para baixar.
+- Ainda não há uma versão pronta para baixar.
 - Não dá nota para quem canta.
