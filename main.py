@@ -41,6 +41,8 @@ _VLC_DLL_DIRECTORY = None
 if getattr(sys, "frozen", False):
     _vlc_runtime_dir = Path(sys._MEIPASS)
     os.environ["VLC_PLUGIN_PATH"] = str(_vlc_runtime_dir / "plugins")
+    # Sem isto, um VLC instalado no computador tomaria o lugar do nosso.
+    os.environ["PYTHON_VLC_LIB_PATH"] = str(_vlc_runtime_dir / "libvlc.dll")
     if os.name == "nt":
         _VLC_DLL_DIRECTORY = os.add_dll_directory(str(_vlc_runtime_dir))
 
@@ -62,7 +64,6 @@ from PySide6.QtWidgets import (
     QSlider,
     QFileDialog,
     QFrame,
-    QMessageBox,
 )
 
 import theme
@@ -865,10 +866,6 @@ class KaraokePlayer(QMainWindow):
             str(path.resolve())
         )
         self.player.set_media(media)
-        print("Janela:", self.size())
-        print("Painel:", self.video_frame.parentWidget().size())
-        print("Área do vídeo:", self.video_frame.size())
-        print("Tamanho mínimo do vídeo:", self.video_frame.minimumSize())
         self.player.set_hwnd(
             int(self.video_surface.winId())
         )

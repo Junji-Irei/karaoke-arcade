@@ -110,7 +110,6 @@ class PlayerTestCase(unittest.TestCase):
             mock.patch.object(
                 celebration, "DURATION", self.celebration_seconds
             ),
-            mock.patch.object(main, "print", lambda *_: None, create=True),
             mock.patch.object(main, "vlc", SimpleNamespace(
                 State=vlc.State,
                 Instance=lambda *args: vlc.Instance(
