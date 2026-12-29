@@ -4,6 +4,10 @@ import os
 import ctypes
 import sysconfig
 import tempfile
+import threading
+import time
+import unicodedata
+from ctypes import wintypes
 from pathlib import Path
 
 _QT_DLL_DIRECTORY_HANDLES = []
@@ -41,8 +45,8 @@ if getattr(sys, "frozen", False):
         _VLC_DLL_DIRECTORY = os.add_dll_directory(str(_vlc_runtime_dir))
 
 import vlc
-from PySide6.QtCore import Qt, QTimer, QEvent
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
+from PySide6.QtGui import QCursor, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -61,6 +65,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+import theme
+from celebration import Celebration
 from pitch import PitchShifter
 
 VIDEO_EXTENSIONS = {
@@ -69,6 +75,29 @@ VIDEO_EXTENSIONS = {
 }
 
 MAX_PITCH = 6
+
+# Segundos com o mouse parado até os controles sumirem na tela cheia.
+CONTROLS_TIMEOUT = 2.5
+
+NO_CATEGORY = "Sem categoria"
+
+MENU_MARGINS = (22, 14, 22, 12)
+
+# PeekMessage: só entrega mensagens enviadas por outras janelas, sem retirar
+# nada da fila (PM_NOREMOVE | PM_QS_SENDMESSAGE).
+SENT_MESSAGES_ONLY = 0x0040 << 16
+
+
+def searchable(text):
+    """Texto para comparação: sem acentos nem diferença de maiúsculas."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(
+        letter for letter in decomposed if not unicodedata.combining(letter)
+    ).casefold()
+
+
+def count_songs(count):
+    return f"{count} música" if count == 1 else f"{count} músicas"
 
 
 def get_video_folder():
@@ -87,8 +116,9 @@ class KaraokePlayer(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("Karaoke Arcade")
+        self.setWindowIcon(theme.app_icon())
         self.resize(1280, 800)
-        self.setMinimumSize(950, 630)
+        self.setMinimumSize(950, 650)
 
         self.video_folder = get_video_folder()
         self.video_files = []
@@ -97,10 +127,12 @@ class KaraokePlayer(QMainWindow):
         self.preview_active = False
         self.preview_attempts = 0
         self.is_paused = False
+        self.cinema_mode = False
         self.full_playback = False
         self.volume_pending = False
         self.pitch = 0
         self.pitch_pending = False
+        self.song_started = False
         self.preview_thumbnail = QPixmap()
 
         self.vlc_instance = vlc.Instance("--avcodec-hw=none")
@@ -127,21 +159,26 @@ class KaraokePlayer(QMainWindow):
         self.playback_timer.setInterval(100)
         self.playback_timer.timeout.connect(self.monitor_playback)
 
+        # O VLC fica com os eventos do mouse sobre o vídeo; por isso a posição
+        # é consultada, em vez de esperar um mouseMoveEvent.
+        self.pointer_position = QCursor.pos()
+        self.pointer_moved_at = 0.0
+        self.pointer_timer = QTimer(self)
+        self.pointer_timer.setInterval(100)
+        self.pointer_timer.timeout.connect(self.watch_pointer)
+
         self.build_interface()
         self.apply_style()
         self.scan_videos()
+        self.search.setFocus()
 
-
-    
     def toggle_full_video(self):
-        self.cinema_mode = not getattr(self, "cinema_mode", False)
+        self.cinema_mode = not self.cinema_mode
     
         if self.cinema_mode:
-            if self.current_video is not None:
-                self.now_title.setText(self.current_video.stem)
-
             # Esconde os elementos da interface normal
             self.header_widget.hide()
+            self.divider.hide()
             self.sidebar.hide()
             self.library_panel.hide()
             self.footer_widget.hide()
@@ -152,7 +189,8 @@ class KaraokePlayer(QMainWindow):
     
             # Ajusta o espaço ocupado pelo painel do player
             self.player_panel.setMinimumSize(0, 0)
-            self.player_layout.setContentsMargins(4, 4, 4, 4)
+            self.root_layout.setContentsMargins(0, 0, 0, 0)
+            self.player_layout.setContentsMargins(0, 0, 0, 0)
             self.player_layout.setSpacing(0)
     
             # Mostra os controles sobre o vídeo
@@ -164,10 +202,9 @@ class KaraokePlayer(QMainWindow):
             self.position_controls_overlay()
     
         else:
-            self.now_title.setText("NOW PLAYING")
-
             # Restaura a interface normal
             self.header_widget.show()
+            self.divider.show()
             self.sidebar.show()
             self.library_panel.show()
             self.footer_widget.show()
@@ -177,6 +214,7 @@ class KaraokePlayer(QMainWindow):
             self.play_button.show()
     
             # Esconde os controles exclusivos do modo cinema
+            self.celebration.stop()
             self.controls_overlay.hide()
             self.exit_cinema_button.hide()
             self.move_controls(
@@ -184,8 +222,93 @@ class KaraokePlayer(QMainWindow):
             )
     
             # Restaura o espaçamento original
+            self.root_layout.setContentsMargins(*MENU_MARGINS)
             self.player_layout.setContentsMargins(16, 16, 16, 16)
             self.player_layout.setSpacing(12)
+
+        self.apply_cinema_style()
+        # Só muda o estado de tela cheia: uma janela maximizada volta assim.
+        full_screen = Qt.WindowState.WindowFullScreen
+        if self.cinema_mode:
+            self.setWindowState(self.windowState() | full_screen)
+            self.pointer_moved_at = time.monotonic()
+            self.pointer_timer.start()
+        else:
+            self.pointer_timer.stop()
+            self.unsetCursor()
+            self.setWindowState(self.windowState() & ~full_screen)
+            if not self.full_playback:
+                self.prepare_next_song()
+
+    def celebrate(self):
+        """Festeja quem cantou até o fim, antes de voltar ao menu."""
+        self.pointer_timer.stop()
+        self.show_controls(False)
+        self.celebration.setGeometry(self.video_frame.rect())
+        self.celebration.start()
+        self.celebration.show()
+        self.celebration.raise_()
+        self.celebration.setFocus()
+
+    def finish_celebration(self):
+        if self.celebration.active and self.cinema_mode:
+            self.toggle_full_video()
+
+    def prepare_next_song(self):
+        """Deixa o menu pronto: é só digitar o nome e apertar Enter."""
+        self.current_video = None
+        for widget in (self.search, self.category_list):
+            widget.blockSignals(True)
+        self.search.clear()
+        self.category_list.setCurrentRow(0)
+        for widget in (self.search, self.category_list):
+            widget.blockSignals(False)
+        self.current_category = "Todas"
+        self.refresh_video_list()
+        self.video_list.scrollToTop()
+        self.search.setFocus()
+
+    def apply_cinema_style(self):
+        for widget in (self.player_panel, self.video_frame):
+            widget.setProperty("cinema", self.cinema_mode)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            # Sem este aviso, o layout ainda reservaria o espaço da borda.
+            QApplication.sendEvent(widget, QEvent(QEvent.Type.StyleChange))
+
+    def watch_pointer(self):
+        """Esconde os controles da tela cheia enquanto o mouse está parado."""
+        position = QCursor.pos()
+        moved = (position - self.pointer_position).manhattanLength() > 2
+        if moved:
+            self.pointer_position = position
+
+        over_video = self.video_frame.rect().contains(
+            self.video_frame.mapFromGlobal(position)
+        )
+        over_controls = (
+            self.controls_overlay.isVisible()
+            and self.controls_overlay.rect().contains(
+                self.controls_overlay.mapFromGlobal(position)
+            )
+        )
+        now = time.monotonic()
+        if moved and over_video or over_controls or not self.full_playback:
+            self.pointer_moved_at = now
+            self.show_controls(True)
+        elif now - self.pointer_moved_at >= CONTROLS_TIMEOUT:
+            self.show_controls(False)
+
+    def show_controls(self, visible):
+        if self.controls_overlay.isVisible() == visible:
+            return
+
+        self.controls_overlay.setVisible(visible)
+        if visible:
+            self.unsetCursor()
+            self.position_controls_overlay()
+        else:
+            self.setCursor(Qt.CursorShape.BlankCursor)
 
     def move_controls(self, layout, pitch_layout):
         """Leva os controles para o vídeo (cinema) ou para o painel (menu)."""
@@ -202,39 +325,47 @@ class KaraokePlayer(QMainWindow):
         # Pausar e parar só fazem sentido com uma música completa tocando.
         self.pause_button.setVisible(self.full_playback)
         self.stop_button.setVisible(self.full_playback)
+        self.play_button.setText(
+            " VOLTAR AO VÍDEO" if self.full_playback else " CANTAR"
+        )
 
     def build_interface(self):
-        central = QWidget()
+        central = theme.Backdrop()
         self.setCentralWidget(central)
 
         root = QVBoxLayout(central)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(16)
+        root.setContentsMargins(*MENU_MARGINS)
+        self.root_layout = root
+        root.setSpacing(12)
 
         # Cabeçalho
         self.header_widget = QWidget()
         header = QHBoxLayout(self.header_widget)
 
-        brand_layout = QVBoxLayout()
-        brand_layout.setSpacing(0)
+        header.setContentsMargins(0, 0, 0, 0)
 
         brand = QLabel("KARAOKE ARCADE")
         brand.setObjectName("brand")
+        logo = theme.logo_pixmap(78, self.devicePixelRatioF())
+        if not logo.isNull():
+            brand.setPixmap(logo)
+            brand.setAccessibleName("Karaoke Arcade")
 
-        subtitle = QLabel("YOUR MUSIC. YOUR STAGE.")
-        subtitle.setObjectName("muted")
-
-        brand_layout.addWidget(brand)
-        brand_layout.addWidget(subtitle)
-
-        header.addLayout(brand_layout)
+        header.addWidget(brand)
         header.addStretch()
 
-        self.library_count = QLabel("0 FAIXAS")
+        self.library_count = QLabel()
         self.library_count.setObjectName("counter")
-        header.addWidget(self.library_count)
+        header.addWidget(
+            self.library_count, 0, Qt.AlignmentFlag.AlignVCenter
+        )
 
         root.addWidget(self.header_widget)
+
+        self.divider = QFrame()
+        self.divider.setObjectName("divider")
+        self.divider.setFixedHeight(2)
+        root.addWidget(self.divider)
 
         # Área principal
         main = QHBoxLayout()
@@ -243,8 +374,8 @@ class KaraokePlayer(QMainWindow):
         # Painel de categorias
         self.sidebar = QFrame()
         self.sidebar.setObjectName("panel")
-        self.sidebar.setMinimumWidth(210)
-        self.sidebar.setMaximumWidth(260)
+        self.sidebar.setMinimumWidth(190)
+        self.sidebar.setMaximumWidth(230)
 
         side_layout = QVBoxLayout(self.sidebar)
         side_layout.setContentsMargins(14, 16, 14, 16)
@@ -256,12 +387,14 @@ class KaraokePlayer(QMainWindow):
 
         self.category_list = QListWidget()
         self.category_list.setObjectName("categoryList")
+        self.category_list.setIconSize(QSize(18, 18))
         self.category_list.currentItemChanged.connect(
             self.on_category_changed
         )
         side_layout.addWidget(self.category_list, 1)
 
-        folder_button = QPushButton("＋  Escolher pasta")
+        folder_button = QPushButton(" ESCOLHER PASTA")
+        folder_button.setIcon(theme.icon("folder", theme.CYAN))
         folder_button.setObjectName("secondaryButton")
         folder_button.clicked.connect(self.choose_folder)
         side_layout.addWidget(folder_button)
@@ -276,13 +409,17 @@ class KaraokePlayer(QMainWindow):
         library_layout.setContentsMargins(16, 16, 16, 16)
         library_layout.setSpacing(12)
 
-        library_heading = QLabel("SELEÇÃO DE MÚSICAS")
+        library_heading = QLabel("ESCOLHA A MÚSICA")
         library_heading.setObjectName("sectionTitle")
         library_layout.addWidget(library_heading)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText(
-            "⌕  Pesquisar música ou arquivo..."
+            "Digite o nome da música..."
+        )
+        self.search.addAction(
+            theme.icon("search", theme.MUTED),
+            QLineEdit.ActionPosition.LeadingPosition,
         )
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.refresh_video_list)
@@ -290,6 +427,14 @@ class KaraokePlayer(QMainWindow):
 
         self.video_list = QListWidget()
         self.video_list.setObjectName("videoList")
+        self.video_list.setIconSize(QSize(22, 22))
+        # Nomes compridos quebram em outra linha, sem rolagem para o lado.
+        self.video_list.setWordWrap(True)
+        self.video_list.setItemDelegate(theme.SongDelegate(self.video_list))
+        self.video_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.video_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         # Seleção, e não item atual: receber o foco muda o item atual sozinho.
         self.video_list.itemSelectionChanged.connect(
             self.on_video_selected
@@ -300,7 +445,7 @@ class KaraokePlayer(QMainWindow):
         )
         library_layout.addWidget(self.video_list, 1)
 
-        self.results_label = QLabel("Selecione uma música para ouvir a prévia")
+        self.results_label = QLabel()
         self.results_label.setObjectName("muted")
         library_layout.addWidget(self.results_label)
 
@@ -315,9 +460,9 @@ class KaraokePlayer(QMainWindow):
         player_layout.setSpacing(12)
         self.player_layout = player_layout
 
-        self.now_title = QLabel("NOW PLAYING")
-        self.now_title.setObjectName("sectionTitle")
-        player_layout.addWidget(self.now_title)
+        self.preview_status = QLabel("●  ESCOLHA UMA MÚSICA")
+        self.preview_status.setObjectName("previewStatus")
+        player_layout.addWidget(self.preview_status)
 
         self.now_playing = QLabel("Escolha uma música")
         self.now_playing.setObjectName("songTitle")
@@ -341,14 +486,17 @@ class KaraokePlayer(QMainWindow):
         self.video_surface.setAttribute(
             Qt.WidgetAttribute.WA_NativeWindow, True
         )
-        video_layout.addWidget(self.video_surface)
+        video_layout.addWidget(self.video_surface, 1)
 
-        self.video_message = QLabel(self.video_frame)
+        # Abaixo do vídeo, e não sobre ele, para nunca cobrir a letra.
+        self.progress_bar = theme.ProgressBar(self.video_frame)
+        video_layout.addWidget(self.progress_bar)
+
+        self.video_message = theme.IdleScreen(self.video_frame)
         self.video_message.setText(
-            "♪\n\nPRÉVIA DA MÚSICA\n\n"
-            "Selecione uma faixa na biblioteca"
+            "PRONTO PARA CANTAR\n"
+            "Enter para cantar  •  ↑ ↓ para ouvir a prévia"
         )
-        self.video_message.setObjectName("videoMessage")
         self.video_message.setAlignment(
             Qt.AlignmentFlag.AlignCenter
         )
@@ -356,6 +504,9 @@ class KaraokePlayer(QMainWindow):
             Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
         )
         self.video_message.setGeometry(self.video_frame.rect())
+
+        self.celebration = Celebration(self.video_frame)
+        self.celebration.finished.connect(self.finish_celebration)
 
         player_layout.addWidget(self.video_frame, 1)
         self.video_frame.installEventFilter(self)
@@ -365,36 +516,30 @@ class KaraokePlayer(QMainWindow):
         self.controls_overlay.setAttribute(
             Qt.WidgetAttribute.WA_NativeWindow, True
         )
-        self.controls_overlay.setStyleSheet("""
-            QFrame#controlsOverlay {
-                background-color: rgba(18, 18, 24, 220);
-                border: 1px solid rgba(255, 255, 255, 35);
-                border-radius: 12px;
-            }
-        """)
 
         self.controls_overlay_layout = QHBoxLayout(self.controls_overlay)
         self.controls_overlay_layout.setContentsMargins(12, 8, 12, 8)
         self.controls_overlay_layout.setSpacing(10)
         
-        self.preview_status = QLabel("●  AGUARDANDO SELEÇÃO")
-        self.preview_status.setObjectName("previewStatus")
-        player_layout.addWidget(self.preview_status)
 
-        self.play_button = QPushButton("▶  REPRODUZIR COMPLETA")
+        self.play_button = QPushButton(" CANTAR")
+        self.play_button.setIcon(theme.icon("play"))
         self.play_button.setObjectName("playButton")
         self.play_button.clicked.connect(self.play_selected_full)
         player_layout.addWidget(self.play_button)
-        self.exit_cinema_button = QPushButton("↩  MENU")
+        self.exit_cinema_button = QPushButton(" MENU")
+        self.exit_cinema_button.setIcon(theme.icon("back", theme.CYAN))
         self.exit_cinema_button.setObjectName("secondaryButton")
         self.exit_cinema_button.clicked.connect(self.toggle_full_video)
         self.controls_overlay_layout.addWidget(self.exit_cinema_button)
-        self.pause_button = QPushButton("⏸  PAUSAR")
+        self.pause_button = QPushButton()
+        self.show_paused(False)
         self.pause_button.setObjectName("secondaryButton")
         self.pause_button.clicked.connect(self.toggle_pause)
         self.exit_cinema_button.hide()
 
-        self.stop_button = QPushButton("■  PARAR")
+        self.stop_button = QPushButton(" PARAR")
+        self.stop_button.setIcon(theme.icon("stop", theme.MAGENTA))
         self.stop_button.setObjectName("secondaryButton")
         self.stop_button.clicked.connect(self.stop_video)
 
@@ -437,8 +582,8 @@ class KaraokePlayer(QMainWindow):
         root.addLayout(main, 1)
 
         self.footer_widget = QLabel(
-            "↑ ↓ NAVEGAR     ENTER REPRODUZIR     "
-            "DUPLO CLIQUE PARA TOCAR A FAIXA COMPLETA"
+            "↑ ↓  OUVIR A PRÉVIA     •     ENTER  CANTAR     •     "
+            "ESC  SAIR DA TELA CHEIA"
         )
         self.footer_widget.setObjectName("footer")
         self.footer_widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -453,14 +598,18 @@ class KaraokePlayer(QMainWindow):
         label = QLabel("TOM")
         label.setObjectName("muted")
 
-        self.pitch_down_button = QPushButton("−")
+        self.pitch_down_button = QPushButton()
+        self.pitch_down_button.setIcon(theme.icon("minus"))
+        self.pitch_down_button.setAccessibleName("Descer meio tom")
         self.pitch_down_button.setToolTip("Descer meio tom")
         self.pitch_down_button.clicked.connect(self.lower_pitch)
         self.pitch_value = QLabel()
         self.pitch_value.setObjectName("pitchValue")
         self.pitch_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.pitch_value.setMinimumWidth(26)
-        self.pitch_up_button = QPushButton("+")
+        self.pitch_up_button = QPushButton()
+        self.pitch_up_button.setIcon(theme.icon("plus"))
+        self.pitch_up_button.setAccessibleName("Subir meio tom")
         self.pitch_up_button.setToolTip("Subir meio tom")
         self.pitch_up_button.clicked.connect(self.raise_pitch)
         self.pitch_reset_button = QPushButton("ORIGINAL")
@@ -479,185 +628,7 @@ class KaraokePlayer(QMainWindow):
         self.set_pitch(0)
 
     def apply_style(self):
-        self.setStyleSheet("""
-            QMainWindow, QWidget {
-                background-color: #101119;
-                color: #F4F4FA;
-                font-family: Segoe UI;
-                font-size: 13px;
-            }
-
-            QFrame#panel {
-                background-color: #191B27;
-                border: 1px solid #2C3042;
-                border-radius: 12px;
-            }
-
-            QLabel#brand {
-                color: #FFFFFF;
-                font-size: 29px;
-                font-weight: 900;
-                letter-spacing: 2px;
-            }
-
-            QLabel#muted {
-                color: #9298B1;
-                font-size: 11px;
-            }
-
-            QLabel#counter {
-                color: #43E8FF;
-                font-weight: bold;
-                padding: 10px;
-                border: 1px solid #304A60;
-                border-radius: 7px;
-            }
-
-            QLabel#sectionTitle {
-                color: #A5AAC2;
-                font-size: 11px;
-                font-weight: bold;
-                letter-spacing: 1px;
-            }
-
-            QLabel#songTitle {
-                color: #FFFFFF;
-                font-size: 20px;
-                font-weight: bold;
-            }
-
-            QLineEdit {
-                background-color: #10121B;
-                border: 1px solid #34384D;
-                border-radius: 7px;
-                padding: 12px;
-                color: #FFFFFF;
-                selection-background-color: #7C3AED;
-            }
-
-            QLineEdit:focus {
-                border: 1px solid #B34DFF;
-            }
-
-            QListWidget {
-                background-color: transparent;
-                border: none;
-                outline: none;
-            }
-
-            QListWidget::item {
-                background-color: #202331;
-                border: 1px solid transparent;
-                border-radius: 7px;
-                padding: 12px 10px;
-                margin: 3px 0;
-            }
-
-            QListWidget::item:hover {
-                background-color: #2B2E41;
-                border: 1px solid #41465E;
-            }
-
-            QListWidget#videoList::item:selected {
-                background-color: #34244C;
-                border: 1px solid #BD55FF;
-                color: #FFFFFF;
-            }
-
-            QListWidget#categoryList::item {
-                background-color: transparent;
-                padding: 10px;
-            }
-
-            QListWidget#categoryList::item:selected {
-                background-color: #302044;
-                border: 1px solid #8F49C9;
-                color: #E7C6FF;
-            }
-
-            QFrame#videoFrame {
-                background-color: #08090E;
-                border: 1px solid #36394A;
-                border-radius: 8px;
-            }
-
-            QLabel#videoMessage {
-                color: #A3A8C0;
-                font-size: 15px;
-                background-color: #08090E;
-            }
-
-            QLabel#previewStatus {
-                color: #43E8FF;
-                font-size: 11px;
-                font-weight: bold;
-            }
-
-            QLabel#footer {
-                color: #777D96;
-                font-size: 10px;
-                padding: 5px;
-            }
-
-            QPushButton {
-                border: none;
-                border-radius: 7px;
-                padding: 12px;
-                font-weight: bold;
-            }
-
-            QPushButton#playButton {
-                background-color: #A83CFA;
-                color: #FFFFFF;
-                padding: 15px;
-            }
-
-            QPushButton#playButton:hover {
-                background-color: #BD61FF;
-            }
-
-            QPushButton#secondaryButton {
-                background-color: #282C3D;
-                color: #D5D8E8;
-            }
-
-            QPushButton#secondaryButton:hover {
-                background-color: #383D54;
-            }
-
-            QLabel#pitchValue {
-                color: #43E8FF;
-                font-weight: bold;
-            }
-
-            QPushButton#pitchButton {
-                background-color: #282C3D;
-                color: #D5D8E8;
-                padding: 5px 11px;
-            }
-
-            QPushButton#pitchButton:hover {
-                background-color: #383D54;
-            }
-
-            QPushButton#pitchButton:disabled {
-                background-color: #1F2230;
-                color: #5C617A;
-            }
-
-            QSlider::groove:horizontal {
-                background: #36394B;
-                height: 5px;
-                border-radius: 2px;
-            }
-
-            QSlider::handle:horizontal {
-                background: #43E8FF;
-                width: 14px;
-                margin: -5px 0;
-                border-radius: 7px;
-            }
-        """)
+        self.setStyleSheet(theme.STYLE)
 
     def category_for(self, path):
         relative_parent = path.parent.relative_to(
@@ -665,7 +636,7 @@ class KaraokePlayer(QMainWindow):
         )
 
         if str(relative_parent) == ".":
-            return "Sem categoria"
+            return NO_CATEGORY
 
         return str(relative_parent).replace("\\", " / ")
 
@@ -683,7 +654,9 @@ class KaraokePlayer(QMainWindow):
         self.category_list.blockSignals(True)
         self.category_list.clear()
 
-        all_item = QListWidgetItem("♫   Todas as músicas")
+        all_item = QListWidgetItem(
+            theme.icon("note", theme.CYAN), "Todas as músicas"
+        )
         all_item.setData(
             Qt.ItemDataRole.UserRole, "Todas"
         )
@@ -694,8 +667,9 @@ class KaraokePlayer(QMainWindow):
             key=str.casefold,
         )
 
+        folder_icon = theme.icon("folder", theme.MUTED)
         for category in categories:
-            item = QListWidgetItem("▸   " + category)
+            item = QListWidgetItem(folder_icon, category)
             item.setData(
                 Qt.ItemDataRole.UserRole, category
             )
@@ -708,7 +682,7 @@ class KaraokePlayer(QMainWindow):
         self.refresh_video_list()
 
     def refresh_video_list(self, *_):
-        term = self.search.text().casefold().strip()
+        term = searchable(self.search.text()).strip()
 
         self.video_list.blockSignals(True)
         self.video_list.clear()
@@ -724,20 +698,17 @@ class KaraokePlayer(QMainWindow):
             ):
                 continue
 
-            searchable = (
-                path.stem + " " + category
-            ).casefold()
-
-            if term and term not in searchable:
+            # "Sem categoria" é só um rótulo, e não algo que se procure.
+            folder = "" if category == NO_CATEGORY else category
+            if term and term not in searchable(f"{path.stem} {folder}"):
                 continue
 
             matches.append(path)
 
+        note_icon = theme.icon("note", theme.MAGENTA)
         for path in matches:
             category = self.category_for(path)
-            item = QListWidgetItem(
-                "♫   " + path.stem
-            )
+            item = QListWidgetItem(note_icon, path.stem)
             item.setToolTip(
                 f"{path.name}\nCategoria: {category}"
             )
@@ -758,10 +729,11 @@ class KaraokePlayer(QMainWindow):
         self.video_list.blockSignals(False)
 
         self.library_count.setText(
-            f"{len(self.video_files)} FAIXAS"
+            count_songs(len(self.video_files)).upper()
         )
         self.results_label.setText(
-            f"{len(matches)} músicas encontradas"
+            count_songs(len(matches))
+            + (" encontrada" if len(matches) == 1 else " encontradas")
         )
 
     def show_selected(self, path):
@@ -853,11 +825,25 @@ class KaraokePlayer(QMainWindow):
             elif volume >= 0:
                 self.player.audio_set_volume(self.volume_slider.value())
 
-        if self.full_playback and self.player.get_state() in (
+        state = self.player.get_state()
+        if state == vlc.State.Playing and self.player.get_time() > 0:
+            self.song_started = True
+
+        duration = self.player.get_length()
+        if duration > 0:
+            self.progress_bar.set_fraction(
+                self.player.get_time() / duration
+            )
+
+        if self.full_playback and state in (
             vlc.State.Ended, vlc.State.Error
         ):
+            # Um vídeo corrompido também "acaba", mas ninguém cantou.
+            sung = self.song_started and state == vlc.State.Ended
             self.stop_video()
-            if getattr(self, "cinema_mode", False):
+            if self.cinema_mode and sung:
+                self.celebrate()
+            elif self.cinema_mode:
                 self.toggle_full_video()
 
     def start_preview(self, path):
@@ -865,7 +851,7 @@ class KaraokePlayer(QMainWindow):
         self.preview_active = False
         self.full_playback = False
         self.update_controls()
-        self.player.stop()
+        self.stop_player()
 
         # Cada música começa no tom original, para o próximo cantor.
         if path != self.current_video:
@@ -911,7 +897,7 @@ class KaraokePlayer(QMainWindow):
             self.apply_sound()
 
             self.preview_status.setText(
-                "●  PRÉVIA AUTOMÁTICA — 25 SEGUNDOS"
+                "●  OUVINDO A PRÉVIA"
             )
             self.preview_end_timer.start(25_000)
             return
@@ -921,7 +907,7 @@ class KaraokePlayer(QMainWindow):
             self.preview_poll_timer.stop()
             self.apply_sound()
             self.preview_status.setText(
-                "●  PRÉVIA — DURAÇÃO INDISPONÍVEL"
+                "●  OUVINDO A PRÉVIA"
             )
             self.preview_end_timer.start(25_000)
 
@@ -959,20 +945,20 @@ class KaraokePlayer(QMainWindow):
             except OSError:
                 pass
 
-        self.player.stop()
+        self.stop_player()
         self.player.audio_set_volume(self.volume_slider.value())
         self.video_message.show()
         if self.preview_thumbnail.isNull():
             self.video_message.setPixmap(QPixmap())
             self.video_message.setText(
-                "♫\n\nPRÉVIA FINALIZADA\n\n"
-                "Selecione novamente ou reproduza a faixa completa"
+                "PRÉVIA FINALIZADA\n"
+                "Enter para cantar  •  clique de novo para repetir"
             )
         else:
             self.video_message.setText("")
             self.update_preview_thumbnail()
         self.preview_status.setText(
-            "●  FAIXA SELECIONADA"
+            "●  MÚSICA ESCOLHIDA"
         )
 
     def load_video_thumbnail(self):
@@ -1004,7 +990,7 @@ class KaraokePlayer(QMainWindow):
 
         # A música já está tocando: volta ao vídeo sem recomeçar.
         if self.full_playback:
-            if not getattr(self, "cinema_mode", False):
+            if not self.cinema_mode:
                 self.toggle_full_video()
             return
 
@@ -1019,7 +1005,7 @@ class KaraokePlayer(QMainWindow):
 
         self.cancel_preview_timers()
         self.preview_active = False
-        self.player.stop()
+        self.stop_player()
 
         media = self.vlc_instance.media_new(
             str(self.current_video.resolve())
@@ -1031,6 +1017,7 @@ class KaraokePlayer(QMainWindow):
         self.video_frame.updateGeometry()
         self.video_frame.repaint()
         self.full_playback = True
+        self.song_started = False
         self.update_controls()
 
         self.video_message.hide()
@@ -1038,31 +1025,37 @@ class KaraokePlayer(QMainWindow):
             self.current_video.stem
         )
         self.preview_status.setText(
-            "●  REPRODUÇÃO COMPLETA"
+            "●  TOCANDO AGORA"
         )
-        if not getattr(self, "cinema_mode", False):
+        if not self.cinema_mode:
             self.toggle_full_video()
         self.player.play()
         self.apply_sound()
         self.is_paused = False
-        self.pause_button.setText("⏸  PAUSAR")
+        self.show_paused(False)
         # O VLC cria a janela de vídeo de forma assíncrona; eleve o overlay
         # depois para mantê-lo acima dessa janela nativa.
         QTimer.singleShot(300, self.position_controls_overlay)
 
         
     
+    def show_paused(self, paused):
+        self.pause_button.setText(" CONTINUAR" if paused else " PAUSAR")
+        self.pause_button.setIcon(
+            theme.icon("play" if paused else "pause", theme.CYAN)
+        )
+
     def toggle_pause(self):
         state = self.player.get_state()
 
         if state == vlc.State.Playing:
             self.player.pause()
             self.is_paused = True
-            self.pause_button.setText("▶  CONTINUAR")
+            self.show_paused(True)
         elif state == vlc.State.Paused:
             self.player.play()
             self.is_paused = False
-            self.pause_button.setText("⏸  PAUSAR")
+            self.show_paused(False)
 
     def eventFilter(self, watched, event):
         if (
@@ -1079,6 +1072,7 @@ class KaraokePlayer(QMainWindow):
             return
 
         self.video_message.setGeometry(self.video_frame.rect())
+        self.celebration.setGeometry(self.video_frame.rect())
         if self.video_message.isVisible():
             self.update_preview_thumbnail()
         margin = 12
@@ -1100,14 +1094,31 @@ class KaraokePlayer(QMainWindow):
 
 
 
+    def stop_player(self):
+        """Para o VLC sem congelar o app.
+
+        Ao fechar o vídeo, o VLC pode precisar entregar um aviso do mouse a
+        esta janela. Se a thread do Qt só esperasse, um travaria o outro; por
+        isso ela recebe esses avisos enquanto o VLC para em outra thread.
+        """
+        stopping = threading.Thread(target=self.player.stop)
+        stopping.start()
+        message = wintypes.MSG()
+        while stopping.is_alive():
+            ctypes.windll.user32.PeekMessageW(
+                ctypes.byref(message), None, 0, 0, SENT_MESSAGES_ONLY
+            )
+            stopping.join(0.005)
+        self.progress_bar.set_fraction(0)
+
     def stop_video(self):
         self.cancel_preview_timers()
         self.preview_active = False
         self.full_playback = False
         self.update_controls()
-        self.player.stop()
+        self.stop_player()
         self.is_paused = False
-        self.pause_button.setText("⏸  PAUSAR")
+        self.show_paused(False)
         self.preview_thumbnail = QPixmap()
         self.player.audio_set_volume(
             self.volume_slider.value()
@@ -1115,20 +1126,26 @@ class KaraokePlayer(QMainWindow):
 
         self.video_message.show()
         self.video_message.setPixmap(QPixmap())
-        self.video_message.setText(
-            "♫\n\nKARAOKE ARCADE\n\n"
-            "Selecione uma música para ouvir a prévia"
-        )
+        if self.current_video is not None:
+            message = (
+                "PRONTO PARA CANTAR\n"
+                "Enter para cantar  •  ↑ ↓ para ouvir a prévia"
+            )
+        elif self.video_files:
+            message = "NADA POR AQUI\nConfira o nome ou tente outra palavra"
+        else:
+            message = "NENHUMA MÚSICA NESTA PASTA\nEscolha outra pasta"
+        self.video_message.setText(message)
 
         self.position_controls_overlay()
 
         if self.current_video is not None:
             self.preview_status.setText(
-                "●  FAIXA SELECIONADA"
+                "●  MÚSICA ESCOLHIDA"
             )
         else:
             self.preview_status.setText(
-                "●  AGUARDANDO SELEÇÃO"
+                "●  ESCOLHA UMA MÚSICA"
             )
 
     def choose_folder(self):
@@ -1148,24 +1165,53 @@ class KaraokePlayer(QMainWindow):
         self.player.audio_set_volume(value)
 
     def keyPressEvent(self, event):
+        if self.celebration.active:
+            # Uma tecla já presa quando a música acabou não pula a festa.
+            if not event.isAutoRepeat():
+                self.finish_celebration()
+                # Quem já saiu digitando não perde a primeira letra.
+                if event.text().isalnum():
+                    self.search.insert(event.text())
+            return
+
         if event.key() == Qt.Key.Key_Return or (
             event.key() == Qt.Key.Key_Enter
         ):
             self.play_selected_full()
             return
 
+        if event.key() == Qt.Key.Key_Escape and self.cinema_mode:
+            self.toggle_full_video()
+            return
+
+        # As setas também funcionam na busca, sem tirar o cursor dela.
+        step = {Qt.Key.Key_Up: -1, Qt.Key.Key_Down: 1}.get(event.key())
+        if step is not None and not self.cinema_mode:
+            row = self.video_list.currentRow() + step
+            if 0 <= row < self.video_list.count():
+                self.video_list.setCurrentRow(row)
+            return
+
         super().keyPressEvent(event)
 
     def closeEvent(self, event):
         self.cancel_preview_timers()
-        self.player.stop()
+        self.pointer_timer.stop()
+        self.celebration.stop()
+        self.stop_player()
         self.player.release()
         self.vlc_instance.release()
         event.accept()
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        # Sem isto, a barra de tarefas mostraria o ícone do Python.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "KaraokeArcade"
+        )
     app = QApplication(sys.argv)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
     window = KaraokePlayer()
     window.show()
 

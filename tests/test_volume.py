@@ -23,7 +23,7 @@ class VolumeTest(PlayerTestCase):
         self.window.preview_end_timer.start(0)
         self.assertTrue(wait_until(
             lambda: self.window.preview_status.text().endswith(
-                "FAIXA SELECIONADA"
+                "MÚSICA ESCOLHIDA"
             )
         ), "a prévia não terminou")
 

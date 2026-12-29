@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import celebration
 import main
 import vlc
 from PySide6.QtCore import QEventLoop, Qt, QTimer
@@ -99,11 +100,15 @@ def wait_until(condition, timeout=5.0):
 
 class PlayerTestCase(unittest.TestCase):
     vlc_options = ("--no-audio",)
+    celebration_seconds = 0.3
 
     def setUp(self):
         patches = [
             mock.patch.object(
                 main, "get_video_folder", lambda: VIDEO_FOLDER
+            ),
+            mock.patch.object(
+                celebration, "DURATION", self.celebration_seconds
             ),
             mock.patch.object(main, "print", lambda *_: None, create=True),
             mock.patch.object(main, "vlc", SimpleNamespace(
